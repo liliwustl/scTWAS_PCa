@@ -1,0 +1,68 @@
+library(data.table)
+library(dplyr)
+library(tidyr)
+library(parallel)
+
+rankTransform <- function(x) {
+  percentile <- rank(x, ties.method = 'random', na.last = NA) / (length(x) + 1)
+  mean_level <- mean(x, na.rm = TRUE)
+  sd_level <- sd(x, na.rm = TRUE)
+  qnorm(percentile, mean_level, sd_level)
+}
+
+# Define populations and input paths
+populations <- list(
+  EUB = "../01_genotype_imputation/EUB_imputation_filter/EUB_All_chromosomes.psam",
+  AFB = "../01_genotype_imputation/AFB_imputation_filter/AFB_All_chromosomes.psam",
+  ASH = "../01_genotype_imputation/ASH_imputation_filter/ASH_All_chromosomes.psam"
+)
+
+# Load filtered pseudobulk expression data
+df <- fread('../Afr_Eur_Eas_blood_single_cell/processed/pseudobulk_expression_by_celltype_NS_condition.tsv')
+
+# Function to create expression matrix
+create_expression_matrix <- function(data) {
+  data <- data %>%
+    select(`Donor ID`, `Gene ID`, logCPM) %>%
+    filter(grepl("^ENSG", `Gene ID`))
+  
+  wide_data <- pivot_wider(data, names_from = `Gene ID`, values_from = logCPM, values_fill = NA)
+  rownames <- wide_data$`Donor ID`
+  wide_data <- wide_data[, !names(wide_data) %in% "Donor ID", drop = FALSE]
+  mat <- as.matrix(wide_data)
+  rownames(mat) <- rownames
+  return(mat)
+}
+
+# Process each population
+for (pop in names(populations)) {
+  pop_sample <- fread(populations[[pop]])
+  sample_ids <- gsub('^popCell_', '', pop_sample$IID)
+  pop_scRNA <- df[df$`Donor ID` %in% sample_ids, ]
+  
+  celltype_list <- split(pop_scRNA, pop_scRNA$celltype)
+  expression_matrices <- lapply(celltype_list, create_expression_matrix)
+  
+  for (celltype in names(expression_matrices)) {
+    dir_path <- file.path(pop, celltype)
+    if (!dir.exists(dir_path)) dir.create(dir_path, recursive = TRUE)
+    
+    tmp <- expression_matrices[[celltype]]
+    tmp <- tmp[order(as.integer(rownames(tmp))), ]
+    
+    cov_file <- paste0('../02_covariate/', pop, '_', celltype, '_NS.cov.txt')
+    subjects_with_covariates <- fread(cov_file)
+    tmp <- tmp[rownames(tmp) %in% subjects_with_covariates$IID, ]
+    
+    tmp <- apply(tmp, 2, rankTransform)
+    
+    save_gene_column <- function(i) {
+      gene_name <- colnames(tmp)[i]
+      tmp_matrix <- data.frame(FID = 'popCell', IID = rownames(tmp), Value = tmp[, i])
+      colnames(tmp_matrix)[3] <- gene_name
+      fwrite(tmp_matrix, file = file.path(dir_path, paste0(gene_name, '_rankTransform.txt')), sep = '\t')
+    }
+    
+    mclapply(seq_len(ncol(tmp)), save_gene_column, mc.cores = 2)
+  }
+}
